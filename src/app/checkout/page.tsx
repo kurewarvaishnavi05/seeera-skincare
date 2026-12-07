@@ -26,64 +26,97 @@ export default function CheckoutPage() {
     zip: ''
   });
 
+  const [paymentMethod, setPaymentMethod] = useState<'online' | 'cod'>('online');
+
   const total = items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+
+  const loadRazorpayScript = () =>
+    new Promise<boolean>((resolve) => {
+      if ((window as any).Razorpay) return resolve(true);
+      const script = document.createElement('script');
+      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+      script.onload = () => resolve(true);
+      script.onerror = () => resolve(false);
+      document.body.appendChild(script);
+    });
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (items.length === 0) return;
-    
+
     setLoading(true);
     setError('');
 
+    const nameParts = shipping.name.trim().split(' ');
+    const orderData = {
+      // Only ids and quantities: the server looks up the real prices.
+      items: items.map(item => ({ id: item.id, quantity: item.quantity })),
+      shippingAddress: {
+        firstName: nameParts[0] || 'Unknown',
+        lastName: nameParts.length > 1 ? nameParts.slice(1).join(' ') : '-',
+        address: `${shipping.street}${shipping.state ? ', ' + shipping.state : ''}`,
+        city: shipping.city,
+        postalCode: shipping.zip,
+        country: 'India',
+        phone: shipping.phone
+      },
+    };
+    const headers = {
+      'Content-Type': 'application/json',
+      ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+    };
+
     try {
-      // Simulate "Cash on Delivery" or bypass payment gateway by directly creating the order
-      // Split the full name for the schema
-      const nameParts = shipping.name.trim().split(' ');
-      const firstName = nameParts[0] || 'Unknown';
-      const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : 'Unknown';
-
-      const orderData = {
-        items: items.map(item => ({ 
-          product: String(item.id).length === 24 ? item.id : "64c23565e3146b9a84abf532", 
-          name: item.name,
-          quantity: item.quantity,
-          price: item.price,
-          image: item.image
-        })),
-        totalAmount: total,
-        shippingAddress: {
-          firstName: firstName,
-          lastName: lastName,
-          address: shipping.street,
-          city: shipping.city,
-          postalCode: shipping.zip,
-          country: shipping.state || "India",
-          phone: shipping.phone
-        },
-        paymentMethod: 'Cash on Delivery',
-        paymentStatus: 'Pending',
-      };
-
-      const res = await fetch('/api/orders', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-        },
-        body: JSON.stringify(orderData)
-      });
-
-      const data = await res.json();
-
-      if (res.ok) {
+      if (paymentMethod === 'cod') {
+        const res = await fetch('/api/orders', { method: 'POST', headers, body: JSON.stringify(orderData) });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.message || 'Failed to place order');
         clearCart();
-        router.push('/profile'); // Redirect to profile to see the order
-      } else {
-        setError(data.message || 'Failed to place order');
+        router.push('/profile');
+        return;
       }
+
+      // --- Online payment via Razorpay ---
+      if (!(await loadRazorpayScript())) throw new Error('Could not load the payment window. Check your connection.');
+
+      const res = await fetch('/api/payment/create-order', { method: 'POST', headers, body: JSON.stringify(orderData) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Could not start payment');
+
+      const rzp = new (window as any).Razorpay({
+        key: data.keyId,
+        amount: data.amount,
+        currency: data.currency,
+        order_id: data.razorpayOrderId,
+        name: 'SeeEra Skincare',
+        description: `Order #${String(data.orderId).slice(-6).toUpperCase()}`,
+        prefill: { name: shipping.name, contact: shipping.phone, email: user?.email || '' },
+        theme: { color: '#613B2B' },
+        handler: async (response: any) => {
+          try {
+            const vr = await fetch('/api/payment/verify', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(response),
+            });
+            const vd = await vr.json();
+            if (!vr.ok) throw new Error(vd.message);
+            clearCart();
+            router.push('/profile');
+          } catch (err: any) {
+            setError(err.message || 'Payment received but verification failed. Please contact support.');
+            setLoading(false);
+          }
+        },
+        modal: { ondismiss: () => setLoading(false) },
+      });
+      rzp.on('payment.failed', (resp: any) => {
+        setError(resp?.error?.description || 'Payment failed. Please try again.');
+        setLoading(false);
+      });
+      rzp.open();
     } catch (err: any) {
-      setError('Network error while placing order.');
-    } finally {
+      setError(err.message || 'Network error while placing order.');
       setLoading(false);
     }
   };
@@ -202,15 +235,39 @@ export default function CheckoutPage() {
                   <CreditCard className="w-5 h-5 mr-3 text-accent-brown" /> Payment Method
                 </h2>
                 
-                <div className="p-4 border-2 border-primary-brown rounded-xl bg-cream/20 flex items-center justify-between cursor-pointer">
-                  <div className="flex items-center">
-                    <div className="w-4 h-4 rounded-full border-[5px] border-primary-brown mr-4"></div>
-                    <span className="font-medium text-primary-brown">Cash on Delivery</span>
-                  </div>
-                  <ShieldCheck className="w-5 h-5 text-green-600" />
+                <div className="space-y-3">
+                  {([
+                    { value: 'online', label: 'Pay Online', sub: 'UPI, Cards, Netbanking, Wallets' },
+                    { value: 'cod', label: 'Cash on Delivery', sub: 'Pay when your order arrives' },
+                  ] as const).map((opt) => {
+                    const selected = paymentMethod === opt.value;
+                    return (
+                      <label
+                        key={opt.value}
+                        className={`p-4 border-2 rounded-xl flex items-center justify-between cursor-pointer transition-colors ${selected ? 'border-primary-brown bg-cream/20' : 'border-primary-brown/15 hover:border-primary-brown/40'}`}
+                      >
+                        <div className="flex items-center">
+                          <input
+                            type="radio"
+                            name="paymentMethod"
+                            value={opt.value}
+                            checked={selected}
+                            onChange={() => setPaymentMethod(opt.value)}
+                            className="sr-only"
+                          />
+                          <div className={`w-4 h-4 rounded-full mr-4 ${selected ? 'border-[5px] border-primary-brown' : 'border-2 border-primary-brown/30'}`}></div>
+                          <div>
+                            <span className="font-medium text-primary-brown block">{opt.label}</span>
+                            <span className="text-xs text-dark-brown/60 font-light">{opt.sub}</span>
+                          </div>
+                        </div>
+                        {selected && <ShieldCheck className="w-5 h-5 text-green-600" />}
+                      </label>
+                    );
+                  })}
                 </div>
                 <p className="text-xs text-dark-brown/50 mt-4 font-light">
-                  For this demo, we are simulating a Cash on Delivery transaction to securely save the order to your MongoDB database.
+                  Online payments are processed securely by Razorpay. We never see or store your card details.
                 </p>
               </div>
 
@@ -265,7 +322,11 @@ export default function CheckoutPage() {
                 disabled={loading}
                 className="w-full mt-8 h-14 bg-dark-brown-red hover:bg-primary-brown text-white tracking-widest uppercase text-sm disabled:opacity-70 shadow-none border-none"
               >
-                {loading ? 'Processing...' : 'Place Order • Cash on Delivery'}
+                {loading
+                  ? 'Processing...'
+                  : paymentMethod === 'online'
+                    ? `Pay ₹${total.toFixed(2)}`
+                    : 'Place Order • Cash on Delivery'}
               </Button>
             </div>
           </div>

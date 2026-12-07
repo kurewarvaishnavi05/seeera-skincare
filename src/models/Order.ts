@@ -23,8 +23,10 @@ const OrderSchema = new mongoose.Schema(
       country: { type: String, required: true },
       phone: { type: String, required: true },
     },
-    paymentMethod: { type: String, required: true, default: 'Credit Card (Simulated)' },
-    paymentStatus: { type: String, enum: ['Pending', 'Paid', 'Failed'], default: 'Paid' },
+    paymentMethod: { type: String, required: true, default: 'Cash on Delivery' },
+    paymentStatus: { type: String, enum: ['Pending', 'Paid', 'Failed'], default: 'Pending' },
+    razorpayOrderId: { type: String, index: true },
+    razorpayPaymentId: { type: String },
     orderStatus: {
       type: String,
       enum: ['Processing', 'Shipped', 'Delivered', 'Cancelled'],
